@@ -23,12 +23,14 @@ import (
 )
 
 const (
-	defaultMaxDays       = 30
-	defaultTruncate      = 80
-	defaultLinesPerSvc   = 5
-	defaultMaxFileSize   = 100
-	defaultMaxEntries    = 100000
-	rsyslogdPath         = "/usr/sbin/rsyslogd"
+	defaultMaxDays          = 30
+	defaultTruncate         = 80
+	defaultLinesPerSvc      = 5
+	defaultMaxFileSize      = 100
+	defaultMaxEntries       = 100000
+	defaultWrapWidth        = 40
+	maxTimeSkewHours        = 24
+	rsyslogdPath            = "/usr/sbin/rsyslogd"
 )
 
 var (
@@ -49,9 +51,10 @@ var (
 		"Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
 	}
 
-	errorIndicators = []string{
-		"error", "failed", "failure", "exception",
-		"critical", "panic", "fatal", "segfault",
+	errorIndicatorsMap = map[string]bool{
+		"error": true, "failed": true, "failure": true,
+		"exception": true, "critical": true, "panic": true,
+		"fatal": true, "segfault": true,
 	}
 	
 	compiledPatterns     []LogPattern
@@ -153,6 +156,25 @@ func DefaultConfig() Config {
 	}
 }
 
+func (c Config) Validate() error {
+	if c.MaxDays < 1 || c.MaxDays > 3650 {
+		return errors.New("max_days must be between 1 and 3650")
+	}
+	if c.TruncateLength < 10 || c.TruncateLength > 1000 {
+		return errors.New("truncate_length must be between 10 and 1000")
+	}
+	if c.MaxLinesPerSvc < 1 || c.MaxLinesPerSvc > 1000 {
+		return errors.New("max_lines_per_service must be between 1 and 1000")
+	}
+	if c.MaxFileSizeMB < 1 || c.MaxFileSizeMB > 10240 {
+		return errors.New("max_file_size_mb must be between 1 and 10240")
+	}
+	if c.MaxMemoryEntries < 100 || c.MaxMemoryEntries > 10000000 {
+		return errors.New("max_memory_entries must be between 100 and 10000000")
+	}
+	return nil
+}
+
 type LogEntry struct {
 	Timestamp time.Time
 	Service   string
@@ -169,7 +191,7 @@ func (e *LogEntry) IsError() bool {
 	}
 	
 	msgLower := strings.ToLower(e.Message)
-	for _, indicator := range errorIndicators {
+	for indicator := range errorIndicatorsMap {
 		if strings.Contains(msgLower, indicator) {
 			return true
 		}
@@ -226,22 +248,29 @@ func compilePatterns(detectRsyslog bool) []LogPattern {
 		},
 	}
 	
-	if detectRsyslog && detectRsyslogVersion() >= 8 {
-		patterns = append(patterns, LogPattern{
-			Name:        "enhanced",
-			Description: "Enhanced syslog format",
-			Regex: regexp.MustCompile(`^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[\d+-:]+)\s+(?P<host>\S+)\s+(?P<service>\S+?)(?:\[(?P<pid>\d+)\])?:?\s+(?:\[(?P<level>\w+)\]\s+)?(?P<message>.+)$`),
-		})
+	if detectRsyslog {
+		version, err := detectRsyslogVersion()
+		if err == nil && version >= 8 {
+			patterns = append(patterns, LogPattern{
+				Name:        "enhanced",
+				Description: "Enhanced syslog format",
+				Regex: regexp.MustCompile(`^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[\d+-:]+)\s+(?P<host>\S+)\s+(?P<service>\S+?)(?:\[(?P<pid>\d+)\])?:?\s+(?:\[(?P<level>\w+)\]\s+)?(?P<message>.+)$`),
+			})
+		}
 	}
 	
 	return patterns
 }
 
-func detectRsyslogVersion() int {
+func detectRsyslogVersion() (int, error) {
+	if _, err := os.Stat(rsyslogdPath); err != nil {
+		return 0, fmt.Errorf("rsyslogd not found: %w", err)
+	}
+	
 	cmd := exec.Command(rsyslogdPath, "-v")
-	output, err := cmd.Output()
+	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("failed to execute rsyslogd: %w", err)
 	}
 	
 	lines := strings.Split(string(output), "\n")
@@ -254,14 +283,14 @@ func detectRsyslogVersion() int {
 					if len(versionParts) > 0 {
 						major, err := strconv.Atoi(versionParts[0])
 						if err == nil {
-							return major
+							return major, nil
 						}
 					}
 				}
 			}
 		}
 	}
-	return 0
+	return 0, errors.New("could not determine rsyslog version")
 }
 
 func (p *LogParser) ParseLine(line string, now time.Time, cutoff time.Time) (*LogEntry, error) {
@@ -284,7 +313,7 @@ func (p *LogParser) ParseLine(line string, now time.Time, cutoff time.Time) (*Lo
 			continue
 		}
 		
-		if timestamp.Before(cutoff) || timestamp.After(now.Add(24*time.Hour)) {
+		if timestamp.Before(cutoff) || timestamp.After(now.Add(maxTimeSkewHours*time.Hour)) {
 			return nil, nil
 		}
 		
@@ -345,7 +374,7 @@ func (p *LogParser) getLikelyPatterns(line string) []LogPattern {
 func (p *LogParser) extractTimestamp(matches []string, names []string, patternName string) (time.Time, error) {
 	values := make(map[string]string)
 	for i, name := range names {
-		if i > 0 && name != "" {
+		if i > 0 && name != "" && i < len(matches) {
 			values[name] = matches[i]
 		}
 	}
@@ -387,10 +416,13 @@ func (p *LogParser) extractTimestamp(matches []string, names []string, patternNa
 	
 	timeParts := strings.Split(timeStr, ".")
 	baseTime := timeParts[0]
+	
 	var microsec int64
 	if len(timeParts) > 1 {
-		micro, _ := strconv.ParseInt(timeParts[1], 10, 64)
-		microsec = micro
+		micro, err := strconv.ParseInt(timeParts[1], 10, 64)
+		if err == nil {
+			microsec = micro
+		}
 	}
 	
 	timeComponents := strings.Split(baseTime, ":")
@@ -398,9 +430,20 @@ func (p *LogParser) extractTimestamp(matches []string, names []string, patternNa
 		return time.Time{}, fmt.Errorf("invalid time format: %s", baseTime)
 	}
 	
-	hour, _ := strconv.Atoi(timeComponents[0])
-	minute, _ := strconv.Atoi(timeComponents[1])
-	second, _ := strconv.Atoi(timeComponents[2])
+	hour, err := strconv.Atoi(timeComponents[0])
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid hour: %s", timeComponents[0])
+	}
+	
+	minute, err := strconv.Atoi(timeComponents[1])
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid minute: %s", timeComponents[1])
+	}
+	
+	second, err := strconv.Atoi(timeComponents[2])
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid second: %s", timeComponents[2])
+	}
 	
 	loc := time.Local
 	timestamp := time.Date(year, time.Month(month), day, hour, minute, second, int(microsec*1000), loc)
@@ -442,10 +485,14 @@ func (p *LogParser) adjustYear(month int, day int) int {
 		return p.LastYear
 	}
 	
-	if *p.LastMonth == 12 && month == 1 && day > 20 {
+	if *p.LastMonth == 12 && month == 1 && day > 25 {
 		p.LastYear = now.Year()
-	} else if *p.LastMonth == 1 && month == 12 && day < 10 {
+	} else if *p.LastMonth == 1 && month == 12 && day < 7 {
 		p.LastYear = now.Year() - 1
+	} else if now.Month() == time.December && month == 1 && day < 7 {
+		if now.Day() > 25 {
+			p.LastYear = now.Year() + 1
+		}
 	}
 	
 	p.LastMonth = &month
@@ -573,6 +620,10 @@ type SyslogAnalyzer struct {
 }
 
 func NewSyslogAnalyzer(logFile string, config Config) (*SyslogAnalyzer, error) {
+	if err := config.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+	
 	if logFile != "" {
 		if !isSafePath(logFile) {
 			return nil, errors.New("unsafe log file path")
@@ -597,12 +648,14 @@ func NewSyslogAnalyzer(logFile string, config Config) (*SyslogAnalyzer, error) {
 }
 
 func isSafePath(path string) bool {
-	resolvedPath, err := filepath.EvalSymlinks(path)
+	absPath, err := filepath.Abs(path)
 	if err != nil {
-		resolvedPath, err = filepath.Abs(path)
-		if err != nil {
-			return false
-		}
+		return false
+	}
+	
+	resolvedPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		resolvedPath = absPath
 	}
 	
 	safePrefixes := []string{
@@ -681,7 +734,7 @@ func (a *SyslogAnalyzer) LoadLogs() error {
 	}
 	
 	if fileInfo.Size() > int64(a.Config.MaxFileSizeMB)*1024*1024 {
-		return errors.New("file too large")
+		return fmt.Errorf("file too large (max: %d MB)", a.Config.MaxFileSizeMB)
 	}
 	
 	now := time.Now()
@@ -715,8 +768,26 @@ func (a *SyslogAnalyzer) LoadLogs() error {
 	a.LinesRead = 0
 	a.EntriesRead = 0
 	
+	samplingRate := 1
+	if a.Config.MaxMemoryEntries > 0 && fileInfo.Size() > 100*1024*1024 {
+		estimatedEntries := int(fileInfo.Size() / 200)
+		if estimatedEntries > a.Config.MaxMemoryEntries {
+			samplingRate = estimatedEntries / a.Config.MaxMemoryEntries
+			if a.Config.Verbose {
+				log.Printf("Large file detected, sampling at 1:%d", samplingRate)
+			}
+		}
+	}
+	
+	lineCount := 0
 	for scanner.Scan() {
 		a.LinesRead++
+		lineCount++
+		
+		if samplingRate > 1 && lineCount%samplingRate != 0 {
+			continue
+		}
+		
 		line := scanner.Text()
 		
 		entry, err := a.Parser.ParseLine(line, now, cutoff)
@@ -729,7 +800,7 @@ func (a *SyslogAnalyzer) LoadLogs() error {
 				a.Store.AddEntry(entry)
 				a.EntriesRead++
 			} else if !a.Store.MemoryWarned {
-				log.Printf("Warning: Memory limit reached (%d entries). Skipping remaining entries.", a.Config.MaxMemoryEntries)
+				log.Printf("Warning: Memory limit reached (%d entries). Using sampled data.", a.Config.MaxMemoryEntries)
 				a.Store.MemoryWarned = true
 			}
 		}
@@ -881,16 +952,16 @@ func (a *SyslogAnalyzer) displayLogEntry(entry *LogEntry, prefix string, isLast 
 		fmt.Printf("%s\033[90m[%s]\033[0m %s%s%s%s\n", 
 			prefix, timeStr, colorStart, levelIndicator, entry.Message, colorEnd)
 	} else if a.Config.WrapLines {
-		wrapWidth := 40
+		wrapWidth := defaultWrapWidth
 		if a.Config.TruncateLength-len(prefix)-len(timeStr)-len(levelIndicator)-4 > wrapWidth {
 			wrapWidth = a.Config.TruncateLength - len(prefix) - len(timeStr) - len(levelIndicator) - 4
 		}
 		
 		if wrapWidth < 20 {
-			wrapWidth = 40
+			wrapWidth = defaultWrapWidth
 		}
 		
-		lines := wrapTextSmart(entry.Message, wrapWidth)
+		lines := wrapText(entry.Message, wrapWidth)
 		for i, line := range lines {
 			if i == 0 {
 				fmt.Printf("%s\033[90m[%s]\033[0m %s%s%s%s\n", 
@@ -916,9 +987,9 @@ func (a *SyslogAnalyzer) displayLogEntry(entry *LogEntry, prefix string, isLast 
 	}
 }
 
-func wrapTextSmart(text string, width int) []string {
+func wrapText(text string, width int) []string {
 	if width <= 0 {
-		width = 40
+		width = defaultWrapWidth
 	}
 	
 	if len(text) <= width {
@@ -946,10 +1017,6 @@ func wrapTextSmart(text string, width int) []string {
 	lines = append(lines, currentLine)
 	
 	return lines
-}
-
-func wrapText(text string, width int) []string {
-	return wrapTextSmart(text, width)
 }
 
 func (a *SyslogAnalyzer) DisplaySummary() {
@@ -995,7 +1062,17 @@ func (a *SyslogAnalyzer) DisplaySummary() {
 	
 	if len(a.Store.Stats.LevelCounts) > 0 {
 		fmt.Println("  Level distribution:")
-		for level, count := range a.Store.Stats.LevelCounts {
+		
+		var levels []LogLevel
+		for level := range a.Store.Stats.LevelCounts {
+			levels = append(levels, level)
+		}
+		sort.Slice(levels, func(i, j int) bool {
+			return levels[i] < levels[j]
+		})
+		
+		for _, level := range levels {
+			count := a.Store.Stats.LevelCounts[level]
 			fmt.Printf("    %s: %d\n", level, count)
 		}
 	}
@@ -1151,14 +1228,22 @@ func main() {
 		config.MaxMemoryEntries = *maxEntries
 	}
 	
+	if err := config.Validate(); err != nil {
+		log.Fatalf("Invalid configuration: %v", err)
+	}
+	
 	if *systemInfo {
 		fmt.Println("System Information:")
 		fmt.Println("  Log parser ready")
 		fmt.Println("  Default paths:", strings.Join(defaultLogPaths, ", "))
 		fmt.Println("  Rsyslog detection:", config.DetectRsyslog)
 		if config.DetectRsyslog {
-			version := detectRsyslogVersion()
-			fmt.Printf("  Rsyslog version: %d\n", version)
+			version, err := detectRsyslogVersion()
+			if err != nil {
+				fmt.Printf("  Rsyslog detection failed: %v\n", err)
+			} else {
+				fmt.Printf("  Rsyslog version: %d\n", version)
+			}
 		}
 		return
 	}
@@ -1230,19 +1315,19 @@ func loadConfig(filename string) Config {
 		return config
 	}
 	
-	if val, ok := configMap["max_days"].(float64); ok {
+	if val, ok := configMap["max_days"].(float64); ok && val >= 1 && val <= 3650 {
 		config.MaxDays = int(val)
 	}
-	if val, ok := configMap["truncate_length"].(float64); ok {
+	if val, ok := configMap["truncate_length"].(float64); ok && val >= 10 && val <= 1000 {
 		config.TruncateLength = int(val)
 	}
-	if val, ok := configMap["max_lines_per_service"].(float64); ok {
+	if val, ok := configMap["max_lines_per_service"].(float64); ok && val >= 1 && val <= 1000 {
 		config.MaxLinesPerSvc = int(val)
 	}
-	if val, ok := configMap["max_file_size_mb"].(float64); ok {
+	if val, ok := configMap["max_file_size_mb"].(float64); ok && val >= 1 && val <= 10240 {
 		config.MaxFileSizeMB = int(val)
 	}
-	if val, ok := configMap["max_memory_entries"].(float64); ok {
+	if val, ok := configMap["max_memory_entries"].(float64); ok && val >= 100 && val <= 10000000 {
 		config.MaxMemoryEntries = int(val)
 	}
 	
