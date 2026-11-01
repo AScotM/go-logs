@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -189,7 +189,7 @@ func (e *LogEntry) IsError() bool {
 
 	msgLower := strings.ToLower(e.Message)
 	for indicator := range errorIndicatorsMap {
-		if strings.Contains(msgLower, indicator) {
+		if strings.Contains(msgLower, indicator) && !strings.Contains(msgLower, "no "+indicator) && !strings.Contains(msgLower, indicator+"_count=0") {
 			return true
 		}
 	}
@@ -197,12 +197,13 @@ func (e *LogEntry) IsError() bool {
 }
 
 type LogParser struct {
-	CurrentYear int
-	LastMonth   *int
-	LastYear    int
-	Patterns    []LogPattern
-	Verbose     bool
-	mu          sync.Mutex
+	CurrentYear   int
+	LastMonth     *int
+	LastYear      int
+	LastTimestamp time.Time
+	Reference     time.Time
+	Patterns      []LogPattern
+	Verbose       bool
 }
 
 type LogPattern struct {
@@ -215,6 +216,7 @@ func NewLogParser(currentYear int, verbose bool, detectRsyslog bool) *LogParser 
 	parser := &LogParser{
 		CurrentYear: currentYear,
 		LastYear:    currentYear,
+		Reference:   time.Now(),
 		Verbose:     verbose,
 	}
 
@@ -343,6 +345,7 @@ func (p *LogParser) ParseLine(line string, now time.Time, cutoff time.Time) (*Lo
 			entry.Service = "unknown"
 		}
 
+		p.LastTimestamp = timestamp
 		return entry, nil
 	}
 
@@ -415,6 +418,9 @@ func (p *LogParser) extractTimestamp(matches []string, names []string, patternNa
 		micro, err := strconv.ParseInt(timeParts[1], 10, 64)
 		if err == nil {
 			microsec = micro
+			if len(timeParts[1]) < 6 {
+				microsec *= int64(math.Pow10(6 - len(timeParts[1])))
+			}
 		}
 	}
 
@@ -464,23 +470,31 @@ func (p *LogParser) parseISOTimestamp(tsStr string) (time.Time, error) {
 		}
 	}
 
+	if t, err := time.Parse(time.RFC3339Nano, tsStr); err == nil {
+		return t, nil
+	}
 	return time.Time{}, errors.New("unsupported ISO timestamp format")
 }
 
 func (p *LogParser) adjustYear(month int, day int) int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	now := time.Now()
-	year := now.Year()
-	candidate := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.Local)
-
-	if candidate.After(now.AddDate(0, 6, 0)) {
-		year--
-	} else if candidate.Before(now.AddDate(0, -6, 0)) {
-		year++
+	reference := p.Reference
+	if reference.IsZero() {
+		reference = time.Now()
 	}
-
+	year := reference.Year()
+	candidate := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.Local)
+	if candidate.After(reference.Add(36 * time.Hour)) {
+		year--
+	}
+	if !p.LastTimestamp.IsZero() {
+		previous := p.LastTimestamp
+		for year > previous.Year()+1 {
+			year--
+		}
+		for year < previous.Year()-1 {
+			year++
+		}
+	}
 	p.LastMonth = &month
 	p.LastYear = year
 	return year
@@ -501,6 +515,7 @@ type Statistics struct {
 	LevelCounts    map[LogLevel]int
 	ErrorCount     int
 	HourlyCounts   [24]int
+	Truncated      bool
 }
 
 func NewLogStore() *LogStore {
@@ -750,12 +765,14 @@ func (a *SyslogAnalyzer) LoadLogs() error {
 		reader = bzip2.NewReader(file)
 	}
 
+	reader = io.LimitReader(reader, int64(a.Config.MaxFileSizeMB)*1024*1024*20)
 	scanner := bufio.NewScanner(reader)
 	buf := make([]byte, 0, 64*1024)
 	scanner.Buffer(buf, 10*1024*1024)
 
 	a.LinesRead = 0
 	a.EntriesRead = 0
+	a.Store = NewLogStore()
 
 	samplingRate := 1
 	if a.Config.MaxMemoryEntries > 0 && fileInfo.Size() > 100*1024*1024 {
@@ -779,7 +796,7 @@ func (a *SyslogAnalyzer) LoadLogs() error {
 
 		line := scanner.Text()
 
-		entry, err := a.Parser.ParseLine(line, now, cutoff)
+		entry, err := a.Parser.ParseAnyLine(line, now, cutoff)
 		if err != nil && a.Config.Verbose {
 			log.Printf("Parse error: %v", err)
 		}
@@ -789,6 +806,7 @@ func (a *SyslogAnalyzer) LoadLogs() error {
 				a.Store.AddEntry(entry)
 				a.EntriesRead++
 			} else if !a.Store.MemoryWarned {
+				a.Store.Stats.Truncated = true
 				log.Printf("Warning: Memory limit reached (%d entries). Using sampled data.", a.Config.MaxMemoryEntries)
 				a.Store.MemoryWarned = true
 			}
@@ -938,8 +956,8 @@ func (a *SyslogAnalyzer) displayLogEntry(entry *LogEntry, prefix string, isLast 
 	}
 
 	if a.Config.ShowFullLines {
-		fmt.Printf("%s\033[90m[%s]\033[0m %s%s%s%s\n",
-			prefix, timeStr, colorStart, levelIndicator, entry.Message, colorEnd)
+		fmt.Printf("%s%s[%s]%s %s%s%s%s\n",
+			prefix, grayStart(a.Config.ColorOutput), timeStr, grayEnd(a.Config.ColorOutput), colorStart, levelIndicator, entry.Message, colorEnd)
 	} else if a.Config.WrapLines {
 		wrapWidth := defaultWrapWidth
 		if a.Config.TruncateLength-len(prefix)-len(timeStr)-len(levelIndicator)-4 > wrapWidth {
@@ -953,8 +971,8 @@ func (a *SyslogAnalyzer) displayLogEntry(entry *LogEntry, prefix string, isLast 
 		lines := wrapText(entry.Message, wrapWidth)
 		for i, line := range lines {
 			if i == 0 {
-				fmt.Printf("%s\033[90m[%s]\033[0m %s%s%s%s\n",
-					prefix, timeStr, colorStart, levelIndicator, line, colorEnd)
+				fmt.Printf("%s%s[%s]%s %s%s%s%s\n",
+					prefix, grayStart(a.Config.ColorOutput), timeStr, grayEnd(a.Config.ColorOutput), colorStart, levelIndicator, line, colorEnd)
 			} else {
 				connector := "│      "
 				if lastService && isLast {
@@ -971,9 +989,22 @@ func (a *SyslogAnalyzer) displayLogEntry(entry *LogEntry, prefix string, isLast 
 			truncation = "..."
 		}
 
-		fmt.Printf("%s\033[90m[%s]\033[0m %s%s%s%s%s\n",
-			prefix, timeStr, colorStart, levelIndicator, message, truncation, colorEnd)
+		fmt.Printf("%s%s[%s]%s %s%s%s%s%s\n",
+			prefix, grayStart(a.Config.ColorOutput), timeStr, grayEnd(a.Config.ColorOutput), colorStart, levelIndicator, message, truncation, colorEnd)
 	}
+}
+
+func grayStart(enabled bool) string {
+	if enabled {
+		return "\033[90m"
+	}
+	return ""
+}
+func grayEnd(enabled bool) string {
+	if enabled {
+		return "\033[0m"
+	}
+	return ""
 }
 
 func wrapText(text string, width int) []string {
@@ -1018,6 +1049,9 @@ func (a *SyslogAnalyzer) DisplaySummary() {
 	fmt.Printf("  Total entries: %d\n", a.Store.Stats.TotalEntries)
 	fmt.Printf("  Unique services: %d\n", len(a.Store.Stats.UniqueServices))
 	fmt.Printf("  Error count: %d\n", a.Store.Stats.ErrorCount)
+	if a.Store.Stats.Truncated {
+		fmt.Println("  WARNING: entry limit reached; totals are incomplete")
+	}
 
 	type serviceCount struct {
 		name  string
@@ -1112,6 +1146,7 @@ func (a *SyslogAnalyzer) ExportJSON(filename string) error {
 			"total_entries":   a.Store.Stats.TotalEntries,
 			"unique_services": len(a.Store.Stats.UniqueServices),
 			"error_count":     a.Store.Stats.ErrorCount,
+			"truncated":       a.Store.Stats.Truncated,
 			"service_counts":  a.Store.Stats.ServiceCounts,
 			"level_counts":    a.Store.Stats.LevelCounts,
 		},
@@ -1122,7 +1157,7 @@ func (a *SyslogAnalyzer) ExportJSON(filename string) error {
 		return err
 	}
 
-	return os.WriteFile(filename, jsonData, 0644)
+	return os.WriteFile(filename, jsonData, 0600)
 }
 
 func (a *SyslogAnalyzer) ExportCSV(filename string) error {
@@ -1170,7 +1205,8 @@ func (a *SyslogAnalyzer) ExportCSV(filename string) error {
 		}
 	}
 
-	return nil
+	writer.Flush()
+	return writer.Error()
 }
 
 func main() {
@@ -1196,6 +1232,8 @@ func main() {
 		maxEntries     = flag.Int("max-entries", defaultMaxEntries, "max log entries")
 		noDetect       = flag.Bool("no-detect", false, "disable rsyslog detection")
 		configFile     = flag.String("config", "", "config file path")
+		extraFiles     = flag.String("files", "", "comma-separated additional log files")
+		forensics      = flag.Bool("forensics", false, "forensic statistics")
 	)
 
 	flag.Parse()
@@ -1203,19 +1241,34 @@ func main() {
 	config := DefaultConfig()
 	if *configFile != "" {
 		config = loadConfig(*configFile)
-	} else {
-		config.MaxDays = *maxDays
-		config.TruncateLength = *truncate
-		config.ShowFullLines = *fullLines
-		config.WrapLines = *wrapLines
-		config.MaxLinesPerSvc = *linesPerSvc
-		config.ColorOutput = !*noColor
-		config.Verbose = *verbose
-		config.EnableAnalysis = *enableAnalysis || *summary || *exportJSON != "" || *exportCSV != ""
-		config.MaxFileSizeMB = *maxFileSize
-		config.DetectRsyslog = !*noDetect
-		config.MaxMemoryEntries = *maxEntries
 	}
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "days":
+			config.MaxDays = *maxDays
+		case "truncate":
+			config.TruncateLength = *truncate
+		case "full":
+			config.ShowFullLines = *fullLines
+		case "wrap":
+			config.WrapLines = *wrapLines
+		case "per-service":
+			config.MaxLinesPerSvc = *linesPerSvc
+		case "no-color":
+			config.ColorOutput = !*noColor
+		case "verbose":
+			config.Verbose = *verbose
+		case "analyze":
+			config.EnableAnalysis = *enableAnalysis
+		case "max-size":
+			config.MaxFileSizeMB = *maxFileSize
+		case "no-detect":
+			config.DetectRsyslog = !*noDetect
+		case "max-entries":
+			config.MaxMemoryEntries = *maxEntries
+		}
+	})
+	config.EnableAnalysis = config.EnableAnalysis || *summary || *forensics || *exportJSON != "" || *exportCSV != ""
 
 	if err := config.Validate(); err != nil {
 		log.Fatalf("Invalid configuration: %v", err)
@@ -1246,7 +1299,14 @@ func main() {
 		log.Fatal(err)
 	}
 
-	if *findErrors {
+	if *extraFiles != "" {
+		if err := analyzer.LoadAdditionalFiles(strings.Split(*extraFiles, ",")); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if *forensics {
+		analyzer.DisplayForensics()
+	} else if *findErrors {
 		errors := analyzer.FindErrors(*serviceFilter, *levelFilter, *messageFilter)
 		if len(errors) > 0 {
 			fmt.Printf("\nFound %d error logs:\n", len(errors))
@@ -1340,4 +1400,181 @@ func loadConfig(filename string) Config {
 	}
 
 	return config
+}
+
+func (a *SyslogAnalyzer) LoadAdditionalFiles(paths []string) error {
+	now := time.Now()
+	cutoff := now.AddDate(0, 0, -a.Config.MaxDays)
+	for _, path := range paths {
+		if !isSafePath(path) {
+			return fmt.Errorf("unsafe path: %s", path)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("not a regular file: %s", path)
+		}
+		if info.Size() > int64(a.Config.MaxFileSizeMB)*1024*1024 {
+			return fmt.Errorf("file exceeds limit: %s", path)
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		var reader io.Reader = file
+		var gz *gzip.Reader
+		if strings.HasSuffix(path, ".gz") {
+			gz, err = gzip.NewReader(file)
+			if err != nil {
+				file.Close()
+				return err
+			}
+			reader = gz
+		}
+		if strings.HasSuffix(path, ".bz2") {
+			reader = bzip2.NewReader(file)
+		}
+		scanner := bufio.NewScanner(io.LimitReader(reader, int64(a.Config.MaxFileSizeMB)*1024*1024*20))
+		scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
+		for scanner.Scan() {
+			a.LinesRead++
+			entry, err := a.Parser.ParseAnyLine(scanner.Text(), now, cutoff)
+			if err != nil {
+				if a.Config.Verbose {
+					log.Printf("parse %s: %v", path, err)
+				}
+				continue
+			}
+			if entry == nil {
+				continue
+			}
+			if a.EntriesRead >= a.Config.MaxMemoryEntries {
+				a.Store.Stats.Truncated = true
+				continue
+			}
+			a.Store.AddEntry(entry)
+			a.EntriesRead++
+		}
+		err = scanner.Err()
+		if gz != nil {
+			gz.Close()
+		}
+		file.Close()
+		if err != nil {
+			return fmt.Errorf("read %s: %w", path, err)
+		}
+	}
+	a.Store.SortAll()
+	return nil
+}
+
+var rfc5424Pattern = regexp.MustCompile(`^<([0-9]{1,3})>([1-9][0-9]*)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$`)
+
+func (p *LogParser) ParseAnyLine(line string, now, cutoff time.Time) (*LogEntry, error) {
+	if strings.HasPrefix(line, "{") {
+		var data map[string]json.RawMessage
+		if json.Unmarshal([]byte(line), &data) == nil {
+			var message, unit, identifier, host, pid, priority, ts string
+			json.Unmarshal(data["MESSAGE"], &message)
+			json.Unmarshal(data["SYSLOG_IDENTIFIER"], &identifier)
+			json.Unmarshal(data["_SYSTEMD_UNIT"], &unit)
+			json.Unmarshal(data["_HOSTNAME"], &host)
+			json.Unmarshal(data["_PID"], &pid)
+			json.Unmarshal(data["PRIORITY"], &priority)
+			json.Unmarshal(data["__REALTIME_TIMESTAMP"], &ts)
+			if message != "" {
+				micros, err := strconv.ParseInt(ts, 10, 64)
+				if err != nil {
+					return nil, nil
+				}
+				stamp := time.UnixMicro(micros)
+				if stamp.Before(cutoff) || stamp.After(now.Add(24*time.Hour)) {
+					return nil, nil
+				}
+				service := identifier
+				if service == "" {
+					service = unit
+				}
+				if service == "" {
+					service = "journal"
+				}
+				e := &LogEntry{Timestamp: stamp, Service: service, Message: message, RawLine: line}
+				if host != "" {
+					e.Host = &host
+				}
+				if pid != "" {
+					e.PID = &pid
+				}
+				if n, err := strconv.Atoi(priority); err == nil && n >= 0 && n <= 7 {
+					level := []LogLevel{LevelEmergency, LevelAlert, LevelCritical, LevelError, LevelWarning, LevelNotice, LevelInfo, LevelDebug}[n]
+					e.Level = &level
+				}
+				return e, nil
+			}
+		}
+	}
+	if m := rfc5424Pattern.FindStringSubmatch(line); m != nil {
+		pri, _ := strconv.Atoi(m[1])
+		if pri > 191 {
+			return nil, nil
+		}
+		stamp, err := time.Parse(time.RFC3339Nano, m[3])
+		if err != nil {
+			return nil, nil
+		}
+		if stamp.Before(cutoff) || stamp.After(now.Add(24*time.Hour)) {
+			return nil, nil
+		}
+		e := &LogEntry{Timestamp: stamp, Service: m[5], Message: m[8], RawLine: line}
+		if m[4] != "-" {
+			host := m[4]
+			e.Host = &host
+		}
+		if m[6] != "-" {
+			pid := m[6]
+			e.PID = &pid
+		}
+		level := []LogLevel{LevelEmergency, LevelAlert, LevelCritical, LevelError, LevelWarning, LevelNotice, LevelInfo, LevelDebug}[pri%8]
+		e.Level = &level
+		return e, nil
+	}
+	return p.ParseLine(line, now, cutoff)
+}
+
+func (a *SyslogAnalyzer) DisplayForensics() {
+	a.DisplaySummary()
+	fmt.Println("\nHourly distribution:")
+	for h, count := range a.Store.Stats.HourlyCounts {
+		fmt.Printf("  %02d:00 %8d %s\n", h, count, strings.Repeat("#", min(50, count/10)))
+	}
+	fmt.Println("\nError concentration:")
+	counts := map[string]int{}
+	for _, e := range a.Store.ErrorIndex {
+		counts[e.Service]++
+	}
+	type pair struct {
+		Service string
+		Count   int
+	}
+	var ranked []pair
+	for service, count := range counts {
+		ranked = append(ranked, pair{service, count})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].Count == ranked[j].Count {
+			return ranked[i].Service < ranked[j].Service
+		}
+		return ranked[i].Count > ranked[j].Count
+	})
+	for i, e := range ranked {
+		if i == 15 {
+			break
+		}
+		fmt.Printf("  %-30s %d\n", e.Service, e.Count)
+	}
+	if a.Store.Stats.Truncated {
+		fmt.Println("WARNING: stored records capped; forensic counts are incomplete")
+	}
 }
