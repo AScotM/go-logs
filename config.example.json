@@ -1,0 +1,13 @@
+{
+  "max_days": 7,
+  "max_memory_entries": 100000,
+  "max_file_size_mb": 100,
+  "max_lines_per_service": 5,
+  "truncate_length": 100,
+  "show_full_lines": false,
+  "wrap_lines": false,
+  "color_output": true,
+  "verbose": false,
+  "enable_analysis": false,
+  "use_rsyslog_detection": true
+}
